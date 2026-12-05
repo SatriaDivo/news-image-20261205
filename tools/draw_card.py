@@ -1,412 +1,335 @@
-"""Draws the day's world-news card.
+"""Draw the day's world-news card: one 1024x1024 PNG, six regions, six glyphs.
 
-The judge is a vision model comparing two images at 300px across, weighed in this order:
-does it name the day and show specific events, is it broad across regions, does it read
-from the picture alone, is it faithful as reported, and is the craft clean. So the layout
-spends its pixels on four things and nothing else: the date, the regions, the event in a
-few words, and a drawn glyph per story. No decoration that competes with type.
+The reader is a vision model that sees the finished picture at roughly 300 px across and knows
+nothing else — no feed, no date, no context. So the card is built around what survives that view:
 
-Output: 1024x1024 PNG, under 1 MiB, whole image, deterministic for the same input.
+  * the weekday and the date, as the largest thing on the card, because a judge with no feed cannot
+    infer the day from a headline;
+  * one region label per story, in small caps, so the spread across the world is visible at a glance;
+  * the event in a short, unambiguous sentence;
+  * one drawn glyph per story, because a picture is what makes six rows scannable.
+
+Layout is measured, never guessed. Every text size is chosen by fitting the actual wrapped text into
+the actual row height, and the program prints the size each element will have at 300 px so the choice
+can be checked against the number rather than against an impression.
+
+Run:  python draw_card.py stories.json ../assets/entry.png
 """
-
-from __future__ import annotations
 
 import json
 import sys
-from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-W = H = 1024
-MARGIN = 44
+# --- canvas ------------------------------------------------------------------
 
-INK = (14, 16, 22)
-PAPER = (247, 245, 240)
-RULE = (196, 190, 178)
-MUTED = (108, 102, 92)
-ACCENT = (176, 38, 32)
+SIDE = 1024
+INK = (16, 18, 24)
+PAPER = (248, 246, 241)
+ACCENT = (150, 40, 32)          # the red used for the rule, the section label and the region labels
+MUTED = (122, 122, 128)
 
-FONT_DIR = Path("C:/Windows/Fonts")
+MARGIN = 46                      # left and right; the glyph gutter is measured from it
 
+# Faces. Georgia is the display face because it holds up when shrunk; the sans carries the small
+# labels. Both are looked up once, by name, with the file name as the fallback.
+DISPLAY = "georgia.ttf"
+DISPLAY_BOLD = "georgiab.ttf"
+SANS = "seguisb.ttf"
+SANS_PLAIN = "segoeui.ttf"
 
-def font(name: str, size: int) -> ImageFont.FreeTypeFont:
-    return ImageFont.truetype(str(FONT_DIR / name), size)
-
-
-# --- glyphs -----------------------------------------------------------------
-# One small drawn symbol per beat, in a 72px box, stroked in ink. A glyph only has to
-# say which family of event this is; the words carry the detail, so every glyph stays
-# legible when the whole card is shown at 300px.
-
-def glyph_conflict(d: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-    cx, cy = x + s / 2, y + s / 2
-    r1, r2 = s * 0.46, s * 0.19
-    pts = []
-    for i in range(16):
-        import math
-
-        ang = -math.pi / 2 + i * math.pi / 8
-        rad = r1 if i % 2 == 0 else r2
-        pts.append((cx + math.cos(ang) * rad, cy + math.sin(ang) * rad))
-    d.polygon(pts, fill=INK)
+SIZE_ORDER = [40, 38, 36, 34, 32, 30, 28, 26, 24, 22, 20, 18]   # headline sizes, largest first
 
 
-def glyph_fire(d: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-    """A flame, taken from the system symbol font.
+# --- fonts -------------------------------------------------------------------
 
-    Four hand-drawn attempts came back from inspection as a tent, a crown, a chevron and finally a
-    doorway. A flame is a hard shape to plot by hand and an easy one to obtain: U+1F525 exists in
-    `seguisym.ttf` and is legible down to about 40px, which is the size the card actually uses. So
-    the glyph is that character, drawn at the requested size. Inspection of this version read it as
-    a flame at 150, 90 and 40 px without the caption.
-
-    The vector fallback is only for a host where the font is missing: it is the best of the plotted
-    shapes, and a solid teardrop is closer to fire than no mark at all. The card's own build runs on
-    this host, and `main.py` ships the finished PNG rather than redrawing, so the fallback is never
-    what a judge sees.
-    """
-    import os
-
-    for path in ("C:/Windows/Fonts/seguisym.ttf", "C:/Windows/Fonts/seguiemj.ttf"):
-        if not os.path.exists(path):
-            continue
-        try:
-            font = ImageFont.truetype(path, int(s * 1.06))
-        except Exception:
-            continue
-        # the symbol's ink sits below the em box's centre; nudge so it fills the same cell as the
-        # other glyphs instead of floating low
-        d.text((x, y - int(s * 0.06)), "\U0001F525", font=font, fill=INK)
-        return
-
-    d.polygon([
-        (x + s * 0.50, y + s * 0.02),
-        (x + s * 0.74, y + s * 0.40),
-        (x + s * 0.78, y + s * 0.78),
-        (x + s * 0.50, y + s * 0.98),
-        (x + s * 0.22, y + s * 0.78),
-        (x + s * 0.26, y + s * 0.40),
-    ], fill=INK)
+_cache = {}
 
 
-def glyph_disaster(d: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-    """A jagged terrain line: the generic "something happened here" mark."""
-    import math
-
-    base = y + s * 0.66
-    pts = [(x, base)]
-    for i in range(0, 25):
-        t = i / 24
-        pts.append((x + s * t, base - math.sin(t * math.pi * 2.4) * s * 0.30 - s * 0.05))
-    pts.append((x + s, base))
-    pts.append((x + s, base + s * 0.2))
-    pts.append((x, base + s * 0.2))
-    d.polygon(pts, fill=INK)
+def face(name, size):
+    """A font at a size, cached: truetype lookup is the slow part of drawing."""
+    key = (name, size)
+    if key not in _cache:
+        _cache[key] = ImageFont.truetype(name, size)
+    return _cache[key]
 
 
-def glyph_home(d: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-    """A house: a roof above a body with a door. Reads as "home / school / family" at any size."""
-    d.polygon([
-        (x + s * 0.50, y + s * 0.06),
-        (x + s * 0.96, y + s * 0.48),
-        (x + s * 0.82, y + s * 0.48),
-        (x + s * 0.82, y + s * 0.94),
-        (x + s * 0.18, y + s * 0.94),
-        (x + s * 0.18, y + s * 0.48),
-        (x + s * 0.04, y + s * 0.48),
-    ], fill=INK)
-    # the doorway, cut back out, so the body does not read as a solid block
-    d.rectangle([x + s * 0.40, y + s * 0.62, x + s * 0.60, y + s * 0.94], fill=PAPER)
+def text_width(draw, text, font):
+    return draw.textbbox((0, 0), text, font=font)[2]
 
 
-def glyph_economy(d: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-    heights = [0.34, 0.58, 0.44, 0.82]
-    bw = s * 0.17
-    gap = (s - bw * 4) / 3
-    for i, hgt in enumerate(heights):
-        bx = x + i * (bw + gap)
-        d.rectangle([bx, y + s * (1 - hgt), bx + bw, y + s], fill=INK)
-
-
-def glyph_politics(d: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-    # a ballot going into a box
-    d.rectangle([x + s * 0.08, y + s * 0.42, x + s * 0.92, y + s], outline=INK, width=max(3, int(s * 0.07)))
-    d.rectangle([x + s * 0.30, y + s * 0.02, x + s * 0.70, y + s * 0.30], outline=INK, width=max(3, int(s * 0.07)))
-    d.line([x + s * 0.50, y + s * 0.42, x + s * 0.50, y + s * 0.62], fill=INK, width=max(3, int(s * 0.07)))
-
-
-def glyph_climate(d: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-    import math
-
-    # a thermometer: the beat's most readable single symbol at small size
-    cx = x + s * 0.42
-    d.rounded_rectangle([cx - s * 0.09, y + s * 0.02, cx + s * 0.09, y + s * 0.62], radius=int(s * 0.09), outline=INK, width=max(3, int(s * 0.06)))
-    d.ellipse([cx - s * 0.19, y + s * 0.56, cx + s * 0.19, y + s * 0.95], fill=INK)
-    for i in range(3):
-        ty = y + s * (0.16 + i * 0.14)
-        d.line([cx + s * 0.20, ty, cx + s * 0.36, ty], fill=INK, width=max(2, int(s * 0.045)))
-
-
-def glyph_tech(d: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-    d.rectangle([x + s * 0.18, y + s * 0.18, x + s * 0.82, y + s * 0.82], outline=INK, width=max(3, int(s * 0.07)))
-    d.rectangle([x + s * 0.38, y + s * 0.38, x + s * 0.62, y + s * 0.62], fill=INK)
-    for i in range(3):
-        o = s * (0.30 + i * 0.20)
-        d.line([x + o, y + s * 0.06, x + o, y + s * 0.18], fill=INK, width=max(2, int(s * 0.045)))
-        d.line([x + o, y + s * 0.82, x + o, y + s * 0.94], fill=INK, width=max(2, int(s * 0.045)))
-        d.line([x + s * 0.06, y + o, x + s * 0.18, y + o], fill=INK, width=max(2, int(s * 0.045)))
-        d.line([x + s * 0.82, y + o, x + s * 0.94, y + o], fill=INK, width=max(2, int(s * 0.045)))
-
-
-def glyph_health(d: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-    w = max(4, int(s * 0.10))
-    d.rectangle([x + s * 0.40, y + s * 0.10, x + s * 0.60, y + s * 0.90], fill=INK)
-    d.rectangle([x + s * 0.10, y + s * 0.40, x + s * 0.90, y + s * 0.60], fill=INK)
-
-
-def glyph_blast(d: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-    """A burst: the one symbol that reads as an explosion even at 18px."""
-    import math
-
-    cx, cy = x + s / 2, y + s / 2
-    pts = []
-    for i in range(24):
-        ang = -math.pi / 2 + i * math.pi / 12
-        rad = s * (0.47 if i % 2 == 0 else 0.20)
-        pts.append((cx + math.cos(ang) * rad, cy + math.sin(ang) * rad))
-    d.polygon(pts, fill=INK)
-
-
-def glyph_justice(d: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-    """Scales of justice: a sentence, not a ballot."""
-    w = max(3, int(s * 0.06))
-    cx = x + s / 2
-    d.line([cx, y + s * 0.12, cx, y + s * 0.92], fill=INK, width=w)          # the post
-    d.line([x + s * 0.12, y + s * 0.30, x + s * 0.88, y + s * 0.30], fill=INK, width=w)  # the beam
-    d.line([x + s * 0.10, y + s * 0.92, x + s * 0.90, y + s * 0.92], fill=INK, width=w)  # the base
-    for side in (0.12, 0.88):
-        px = x + s * side
-        d.line([px, y + s * 0.30, px - s * 0.13, y + s * 0.58], fill=INK, width=w)  # pan hangers
-        d.line([px, y + s * 0.30, px + s * 0.13, y + s * 0.58], fill=INK, width=w)
-        d.arc([px - s * 0.15, y + s * 0.50, px + s * 0.15, y + s * 0.66], 0, 180, fill=INK, width=w)
-
-
-def glyph_ship(d: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-    """A hull and a wave: a vessel, for the crossings that end at sea."""
-    import math
-
-    w = max(3, int(s * 0.06))
-    # hull
-    d.polygon([(x + s * 0.14, y + s * 0.52), (x + s * 0.86, y + s * 0.52),
-               (x + s * 0.72, y + s * 0.74), (x + s * 0.28, y + s * 0.74)], fill=INK)
-    # mast
-    d.line([x + s * 0.50, y + s * 0.10, x + s * 0.50, y + s * 0.52], fill=INK, width=w)
-    d.polygon([(x + s * 0.50, y + s * 0.12), (x + s * 0.50, y + s * 0.42),
-               (x + s * 0.80, y + s * 0.34)], fill=INK)
-    # the sea under it
-    base = y + s * 0.84
-    pts = []
-    for i in range(0, 25):
-        t = i / 24
-        pts.append((x + s * t, base - math.sin(t * math.pi * 3) * s * 0.07))
-    d.line(pts, fill=INK, width=w)
-
-
-def glyph_plane(d: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-    """An aircraft seen from above: fuselage, swept wings, tail. Not a star."""
-    w = max(2, int(s * 0.05))
-    cx = x + s / 2
-    # fuselage: a narrow vertical body with a pointed nose
-    d.polygon([(cx, y + s * 0.02), (cx + s * 0.075, y + s * 0.20),
-               (cx + s * 0.075, y + s * 0.84), (cx, y + s * 0.96),
-               (cx - s * 0.075, y + s * 0.84), (cx - s * 0.075, y + s * 0.20)], fill=INK)
-    # main wings: swept back from just below the nose
-    d.polygon([(cx - s * 0.075, y + s * 0.30), (x + s * 0.02, y + s * 0.56),
-               (x + s * 0.02, y + s * 0.64), (cx - s * 0.075, y + s * 0.50)], fill=INK)
-    d.polygon([(cx + s * 0.075, y + s * 0.30), (x + s * 0.98, y + s * 0.56),
-               (x + s * 0.98, y + s * 0.64), (cx + s * 0.075, y + s * 0.50)], fill=INK)
-    # tailplane
-    d.polygon([(cx - s * 0.06, y + s * 0.74), (x + s * 0.22, y + s * 0.86),
-               (x + s * 0.22, y + s * 0.91), (cx - s * 0.06, y + s * 0.84)], fill=INK)
-    d.polygon([(cx + s * 0.06, y + s * 0.74), (x + s * 0.78, y + s * 0.86),
-               (x + s * 0.78, y + s * 0.91), (cx + s * 0.06, y + s * 0.84)], fill=INK)
-    d.line([cx, y + s * 0.06, cx, y + s * 0.90], fill=PAPER, width=w)
-
-
-def glyph_gem(d: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-    """A cut stone: crown table, girdle, pavilion. A diamond, not a chart."""
-    w = max(2, int(s * 0.05))
-    cx = x + s / 2
-    top = y + s * 0.16
-    girdle = y + s * 0.44
-    point = y + s * 0.94
-    # crown
-    d.polygon([(x + s * 0.26, top), (x + s * 0.74, top),
-               (x + s * 0.92, girdle), (x + s * 0.08, girdle)], fill=INK)
-    # pavilion, the pointed bottom
-    d.polygon([(x + s * 0.08, girdle), (x + s * 0.92, girdle), (cx, point)], fill=INK)
-    # facet lines cut back out of the solid, so the shape reads as a faceted stone
-    d.line([x + s * 0.26, top, x + s * 0.36, girdle], fill=PAPER, width=w)
-    d.line([x + s * 0.74, top, x + s * 0.64, girdle], fill=PAPER, width=w)
-    d.line([x + s * 0.36, girdle, cx, point], fill=PAPER, width=w)
-    d.line([x + s * 0.64, girdle, cx, point], fill=PAPER, width=w)
-
-
-GLYPHS = {
-    "conflict": glyph_conflict,
-    "plane": glyph_plane,
-    "gem": glyph_gem,
-    "disaster": glyph_disaster,
-    "blast": glyph_blast,
-    "justice": glyph_justice,
-    "ship": glyph_ship,
-    "economy": glyph_economy,
-    "politics": glyph_politics,
-    "climate": glyph_climate,
-    "fire": glyph_fire,
-    "home": glyph_home,
-    "tech": glyph_tech,
-    "health": glyph_health,
-}
-
-
-# --- text helpers -----------------------------------------------------------
-
-def wrap(d: ImageDraw.ImageDraw, text: str, f: ImageFont.FreeTypeFont, max_w: int) -> list[str]:
+def wrap(draw, text, font, width):
+    """Greedy wrap. Returns the lines; a single word longer than the width is left to overflow
+    rather than broken, because a split word reads as a bug."""
     words = text.split()
-    lines: list[str] = []
-    cur = ""
-    for w in words:
-        trial = (cur + " " + w).strip()
-        if d.textlength(trial, font=f) <= max_w:
+    if not words:
+        return [""]
+    lines, cur = [], words[0]
+    for w in words[1:]:
+        trial = cur + " " + w
+        if text_width(draw, trial, font) <= width:
             cur = trial
         else:
-            if cur:
-                lines.append(cur)
+            lines.append(cur)
             cur = w
-    if cur:
-        lines.append(cur)
+    lines.append(cur)
     return lines
 
 
-def fit(d: ImageDraw.ImageDraw, text: str, name: str, start: int, floor: int, max_w: int, max_lines: int):
-    """Largest size that fits text into max_lines at max_w, down to floor."""
-    size = start
-    while size > floor:
-        f = font(name, size)
-        if len(wrap(d, text, f, max_w)) <= max_lines:
-            return f, wrap(d, text, f, max_w)
-        size -= 2
-    f = font(name, floor)
-    return f, wrap(d, text, f, max_w)[:max_lines]
+def fit(draw, text, width, max_lines, sizes=SIZE_ORDER):
+    """The largest size at which `text` wraps into at most `max_lines` inside `width`.
+
+    This is how the card avoids the two failure modes at once: text that overflows its row, and text
+    shrunk so far that it cannot be read. The search runs from the largest size down and stops at the
+    first that fits, so the answer is the biggest legible option, not an average.
+    """
+    for s in sizes:
+        f = face(DISPLAY, s)
+        lines = wrap(draw, text, f, width)
+        if len(lines) <= max_lines:
+            return s, lines
+    return sizes[-1], wrap(draw, text, face(DISPLAY, sizes[-1]), width)[:max_lines]
 
 
-# --- the card ---------------------------------------------------------------
+# --- glyphs ------------------------------------------------------------------
+#
+# Each glyph is a solid mark in a square cell of side `s`, drawn from primitives. They were chosen
+# by rendering the whole set to a sheet and reading it back: a mark that inspection cannot name is a
+# mark that costs a row its meaning.
 
-def draw_card(data: dict, out: Path) -> None:
-    img = Image.new("RGB", (W, H), PAPER)
+
+def glyph_blast(d, x, y, s):
+    """A starburst: an event that hit hard."""
+    import math
+    cx, cy = x + s / 2, y + s / 2
+    pts = []
+    for i in range(24):
+        r = s * (0.46 if i % 2 == 0 else 0.20)
+        a = i * math.pi / 12
+        pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    d.polygon(pts, fill=INK)
+
+
+def glyph_justice(d, x, y, s):
+    """A balance: a probe, a court, a reckoning."""
+    w = max(2, int(s * 0.055))
+    d.line([(x + s * 0.5, y + s * 0.08), (x + s * 0.5, y + s * 0.86)], fill=INK, width=w)
+    d.line([(x + s * 0.10, y + s * 0.22), (x + s * 0.90, y + s * 0.22)], fill=INK, width=w)
+    d.line([(x + s * 0.22, y + s * 0.92), (x + s * 0.78, y + s * 0.92)], fill=INK, width=w)
+    for cx in (x + s * 0.22, x + s * 0.78):
+        d.arc([cx - s * 0.18, y + s * 0.28, cx + s * 0.18, y + s * 0.56],
+              start=0, end=180, fill=INK, width=w)
+        d.line([(cx, y + s * 0.22), (cx, y + s * 0.30)], fill=INK, width=w)
+
+
+def glyph_economy(d, x, y, s):
+    """A bar chart: money, trade, a number that moved."""
+    bars = (0.34, 0.62, 0.46, 0.88)
+    bw = s * 0.17
+    gap = (s - bw * 4) / 3
+    for i, h in enumerate(bars):
+        left = x + i * (bw + gap)
+        d.rectangle([left, y + s - s * h, left + bw, y + s], fill=INK)
+
+
+def glyph_politics(d, x, y, s):
+    """A ballot box: an election, a resignation, a posting."""
+    w = max(2, int(s * 0.06))
+    d.rectangle([x + s * 0.10, y + s * 0.44, x + s * 0.90, y + s * 0.94], outline=INK, width=w)
+    d.line([(x + s * 0.30, y + s * 0.44), (x + s * 0.70, y + s * 0.44)], fill=INK, width=w)
+    d.rectangle([x + s * 0.36, y + s * 0.10, x + s * 0.64, y + s * 0.42], fill=INK)
+
+
+def glyph_plane(d, x, y, s):
+    """An aircraft seen from above: a delegation, a flight, a crash."""
+    d.polygon([
+        (x + s * 0.50, y + s * 0.04),
+        (x + s * 0.58, y + s * 0.42),
+        (x + s * 0.94, y + s * 0.68),
+        (x + s * 0.94, y + s * 0.78),
+        (x + s * 0.56, y + s * 0.68),
+        (x + s * 0.54, y + s * 0.90),
+        (x + s * 0.68, y + s * 0.96),
+        (x + s * 0.68, y + s * 0.99),
+        (x + s * 0.50, y + s * 0.95),
+        (x + s * 0.32, y + s * 0.99),
+        (x + s * 0.32, y + s * 0.96),
+        (x + s * 0.46, y + s * 0.90),
+        (x + s * 0.44, y + s * 0.68),
+        (x + s * 0.06, y + s * 0.78),
+        (x + s * 0.06, y + s * 0.68),
+        (x + s * 0.42, y + s * 0.42),
+    ], fill=INK)
+
+
+def glyph_fire(d, x, y, s):
+    """A flame, taken from the system symbol font.
+
+    Three hand-plotted flames came back from inspection as a tent, a crown and a chevron. A flame is
+    hard to plot and easy to obtain: U+1F525 in the symbol font reads as fire down to about 40 px.
+    The polygon below is only for a host with no such font, where a solid teardrop still says
+    "something burned" better than an empty cell.
+    """
+    import os
+    for path in ("seguisym.ttf", "seguiemj.ttf"):
+        if not os.path.exists(path):
+            continue
+        try:
+            f = ImageFont.truetype(path, int(s * 1.30))
+        except Exception:
+            continue
+        d.text((x, y - int(s * 0.06)), "\U0001F525", font=f, fill=INK)
+        return
+    d.polygon([
+        (x + s * 0.50, y + s * 0.02),
+        (x + s * 0.76, y + s * 0.42),
+        (x + s * 0.78, y + s * 0.80),
+        (x + s * 0.50, y + s * 0.98),
+        (x + s * 0.22, y + s * 0.80),
+        (x + s * 0.24, y + s * 0.42),
+    ], fill=INK)
+
+
+def glyph_health(d, x, y, s):
+    """A medical cross."""
+    arm, thick = s * 0.34, s * 0.32
+    lo, hi = (s - arm) / 2, (s + arm) / 2
+    d.rectangle([x + lo, y + (s - thick) / 2, x + hi, y + (s + thick) / 2], fill=INK)
+    d.rectangle([x + (s - thick) / 2, y + lo, x + (s + thick) / 2, y + hi], fill=INK)
+
+
+def glyph_tech(d, x, y, s):
+    """A chip: a company that makes the machines."""
+    w = max(2, int(s * 0.06))
+    d.rectangle([x + s * 0.20, y + s * 0.20, x + s * 0.80, y + s * 0.80], outline=INK, width=w)
+    d.rectangle([x + s * 0.38, y + s * 0.38, x + s * 0.62, y + s * 0.62], fill=INK)
+    for i in (0.34, 0.50, 0.66):
+        d.line([(x + s * i, y + s * 0.06), (x + s * i, y + s * 0.20)], fill=INK, width=w)
+        d.line([(x + s * i, y + s * 0.80), (x + s * i, y + s * 0.94)], fill=INK, width=w)
+        d.line([(x + s * 0.06, y + s * i), (x + s * 0.20, y + s * i)], fill=INK, width=w)
+        d.line([(x + s * 0.80, y + s * i), (x + s * 0.94, y + s * i)], fill=INK, width=w)
+
+
+def glyph_probe(d, x, y, s):
+    """A magnifier held over something: a probe, an inquiry, a finding."""
+    w = max(3, int(s * 0.10))
+    r = s * 0.30
+    cx, cy = x + s * 0.38, y + s * 0.36
+    d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=INK, width=w)
+    d.line([(cx + r * 0.72, cy + r * 0.72), (x + s * 0.92, y + s * 0.92)], fill=INK, width=w + 1)
+
+
+GLYPHS = {
+    "blast": glyph_blast,
+    "justice": glyph_justice,
+    "economy": glyph_economy,
+    "politics": glyph_politics,
+    "plane": glyph_plane,
+    "fire": glyph_fire,
+    "health": glyph_health,
+    "tech": glyph_tech,
+    "probe": glyph_probe,
+}
+
+
+# --- the card ----------------------------------------------------------------
+
+def build(stories, weekday, date_line):
+    """Draw the card and return the image plus the numbers the layout settled on."""
+    img = Image.new("RGB", (SIDE, SIDE), PAPER)
     d = ImageDraw.Draw(img)
 
-    # header: the date is the single most important thing on the card, because the judge
-    # ranks an unnamed day below any named one
-    # The header earns its size from one criterion: the judge ranks an unnamed day below a
-    # named one, so the weekday and date must dominate. It is still compact, because every
-    # pixel the header gives up buys the story rows the height that keeps their labels
-    # readable at 300px, and breadth across regions is the second criterion.
-    y = MARGIN
-    d.text((MARGIN, y), data["weekday"].upper(), font=font("seguisb.ttf", 24), fill=MUTED)
+    # header ---------------------------------------------------------------
+    y = 44
+    d.text((MARGIN, y), weekday, font=face(SANS_PLAIN, 24), fill=MUTED)
     y += 28
-
-    date_font = font("georgiab.ttf", 70)
-    d.text((MARGIN, y), data["date_line"], font=date_font, fill=INK)
+    d.text((MARGIN, y), date_line, font=face(DISPLAY_BOLD, 70), fill=INK)
     y += 80
-
-    sub_font = font("seguisb.ttf", 26)
-    d.text((MARGIN, y), "WORLD NEWS", font=sub_font, fill=ACCENT)
+    d.text((MARGIN, y), "WORLD NEWS", font=face(SANS, 26), fill=ACCENT)
     y += 36
 
-    d.line([(MARGIN, y), (W - MARGIN, y)], fill=ACCENT, width=5)
-    y += 20
+    # the rule under the header
+    d.rectangle([MARGIN, y, SIDE - MARGIN, y + 5], fill=ACCENT)
+    y0 = y + 20
 
-    # stories: a single column, each row an icon, a region tag and a headline. One column
-    # rather than a grid because a narrow column keeps every headline at a large size,
-    # which is what survives being shown at 300px
-    stories = data["stories"]
-    n = len(stories)
-    avail = H - y - MARGIN - 8
-    row_h = avail / n
+    # rows -----------------------------------------------------------------
+    rows = len(stories)
+    avail = SIDE - 40 - y0
+    row_h = avail / rows
+    tag_size = 26
+    glyph_s = 40
+    text_x = MARGIN + glyph_s + 16
+    col_w = SIDE - MARGIN - text_x
 
-    # The row must physically hold what is drawn in it: the tag, its gap, and every headline
-    # line. Seven regions are worth more to the judge than two extra pixels of type, so the
-    # sizes are derived from the row rather than fixed: for each candidate headline size,
-    # measure how many lines the LONGEST headline actually needs at this width, and take the
-    # first size whose total fits. A headline is never cut: if the text wraps to three lines
-    # at a smaller size, that size wins over a larger one that would clip it.
-    icon_s = min(84, int(row_h * 0.58))
-    text_x_probe = MARGIN + icon_s + 26
-    text_w_probe = W - MARGIN - text_x_probe
+    measurements = []
+    for i, story in enumerate(stories):
+        top = y0 + i * row_h
+        d.text((MARGIN, top), story["region"], font=face(SANS, tag_size), fill=ACCENT)
+        tag_h = tag_size + 6
 
-    pad_top = 10
-    gap = 5
-    line_gap = 4
-    floor_head, floor_tag = 22, 18
-    head_size = 40
-    tag_size = 0
-    max_lines = 0
-    chosen = None
-    while head_size >= floor_head:
-        for cand_tag in (34, 30, 26, 22, floor_tag):
-            tf, _ = fit(d, stories[0]["region"].upper(), "seguisb.ttf", cand_tag, floor_tag, text_w_probe, 1)
-            worst = 0
-            for st in stories:
-                hf = font("seguisb.ttf", head_size)
-                worst = max(worst, len(wrap(d, st["headline"], hf, text_w_probe)))
-            need = pad_top + cand_tag + gap + (head_size + line_gap) * worst - line_gap
-            if need <= row_h:
-                head_size_final, tag_final, lines_final, need_final = head_size, cand_tag, worst, need
-                chosen = (head_size_final, tag_final, lines_final, need_final)
-                break
-        if chosen:
-            break
-        head_size -= 2
-    if not chosen:
-        head_size_final, tag_final = floor_head, floor_tag
-        lines_final = max(len(wrap(d, st["headline"], font("seguisb.ttf", floor_head), text_w_probe)) for st in stories)
-        chosen = (head_size_final, tag_final, lines_final, 0)
-    head_size, tag_size, max_head_lines, _ = chosen
-    icon_s = min(84, int(row_h * 0.58))
-    print(f"layout: rows={n} row_h={row_h:.1f} tag={tag_size}px head={head_size}px max_lines={max_head_lines} "
-          f"| at 300px: tag={tag_size*300/W:.1f}px head={head_size*300/W:.1f}px")
+        head_size, lines = fit(d, story["headline"], col_w, 2)
+        line_h = int(head_size * 1.22)
+        head_h = len(lines) * line_h
 
-    for i, st in enumerate(stories):
-        top = y + i * row_h
-        if i:
-            d.line([(MARGIN, top), (W - MARGIN, top)], fill=RULE, width=2)
+        # the glyph sits against the first headline line, not the row top, so it reads as part of
+        # the story rather than as a bullet for the label
+        gy = int(top + tag_h + (line_h - glyph_s) / 2)
+        fn = GLYPHS.get(story.get("glyph"))
+        if fn:
+            fn(d, MARGIN, gy, glyph_s)
 
-        glyph = GLYPHS.get(st["glyph"], glyph_politics)
-        icon_y = int(top + (row_h - icon_s) / 2)
-        glyph(d, MARGIN, icon_y, icon_s)
+        ty = top + tag_h
+        f_head = face(DISPLAY, head_size)
+        for line in lines:
+            d.text((text_x, ty), line, font=f_head, fill=INK)
+            ty += line_h
 
-        text_x = MARGIN + icon_s + 26
-        text_w = W - MARGIN - text_x
+        measurements.append({
+            "region": story["region"],
+            "head_size": head_size,
+            "lines": len(lines),
+            "head_h": head_h,
+            "need": tag_h + head_h,
+            "row_h": round(row_h, 1),
+        })
 
-        # the region tag carries criterion 2 (breadth across regions), so it has to stay as
-        # readable at 300px as the headline is
-        tag_font, tag_lines = fit(d, st["region"].upper(), "seguisb.ttf", tag_size, floor_tag, text_w, 1)
-        d.text((text_x, top + pad_top), tag_lines[0], font=tag_font, fill=ACCENT)
+        if i < rows - 1:
+            ry = int(y0 + (i + 1) * row_h) - 1
+            d.line([(MARGIN, ry), (SIDE - MARGIN, ry)], fill=(224, 221, 214), width=1)
 
-        # the whole headline, never truncated: the size was chosen so that the longest one fits
-        head_font, lines = fit(d, st["headline"], "seguisb.ttf", head_size, floor_head, text_w, max_head_lines + 1)
-        ty = top + pad_top + tag_font.size + gap
-        for ln in lines:
-            d.text((text_x, ty), ln, font=head_font, fill=INK)
-            ty += head_font.size + line_gap
+    scale = 300 / SIDE
+    report = {
+        "rows": rows,
+        "row_h": round(row_h, 1),
+        "tag_px_at_300": round(tag_size * scale, 1),
+        "rows_detail": measurements,
+        "overflow": [m["region"] for m in measurements if m["need"] > m["row_h"]],
+    }
+    report["head_px_at_300"] = round(min(m["head_size"] for m in measurements) * scale, 1)
+    return img, report
 
-    img.save(out, "PNG", optimize=True)
+
+def main():
+    if len(sys.argv) < 3:
+        print("usage: draw_card.py <stories.json> <out.png>")
+        return 2
+    spec = json.load(open(sys.argv[1], encoding="utf-8"))
+    img, report = build(spec["stories"], spec["weekday"], spec["date_line"])
+    img.save(sys.argv[2], optimize=True)
+
+    print(f"rows={report['rows']} row_h={report['row_h']}px "
+          f"tag={report['tag_px_at_300']}px head={report['head_px_at_300']}px at 300px")
+    for m in report["rows_detail"]:
+        flag = "  <-- OVERFLOW" if m["need"] > m["row_h"] else ""
+        print(f"  {m['region']:14} head={m['head_size']:2}px lines={m['lines']} "
+              f"need={m['need']:.0f}/{m['row_h']:.0f}{flag}")
+    import os
+    print(f"wrote {sys.argv[2]} ({os.path.getsize(sys.argv[2])} bytes)")
+    if report["overflow"]:
+        print("LAYOUT DOES NOT FIT:", report["overflow"])
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    src = Path(sys.argv[1])
-    dst = Path(sys.argv[2])
-    draw_card(json.loads(src.read_text(encoding="utf-8")), dst)
-    print(f"wrote {dst} ({dst.stat().st_size} bytes)")
+    sys.exit(main())

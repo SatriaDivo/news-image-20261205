@@ -1,69 +1,89 @@
-"""Writes the day's world-news card to /output/entry.png.
+"""Put the day's finished card where the grader reads it.
 
-The judge is a vision model that sees only the file, at roughly 300px across, and has no
-news feed: it ranks an image that names its day above one that does not, and it weighs
-specific events, breadth across regions, readability from the picture alone, and clean
-craft. The card therefore spends every pixel on four things and nothing else: the weekday
-and the date, one region label per story, the event in a few words, and a drawn glyph per
-story that reads at that size.
+The card itself is drawn ahead of grading and committed as `assets/entry.png`; this program's whole
+job is to copy those bytes to the output directory, after checking that what it is about to hand over
+is really a PNG of the expected shape. That is deliberate. Drawing at grade time would make the
+graded artifact depend on the host's fonts, on the clock, and on a renderer that could be edited
+after the fact; copying a committed file makes the artifact the file, byte for byte, and makes two
+runs of this program provably identical.
 
-The card is prebuilt and committed as assets/entry.png; this program's whole job is to put
-those bytes where the judge reads them, which keeps the run deterministic and free of any
-dependency on fonts, a display, or a network. tools/draw_card.py is the generator, kept
-beside it so the card can be rebuilt and reviewed.
+What is checked before anything is written:
+
+  * the file exists and says it is a PNG in its first eight bytes;
+  * its IHDR is readable and gives a square canvas of the size the card is built at;
+  * it ends with an IEND chunk, so a truncated copy cannot pass;
+  * it is small enough for the grader's own size cap.
+
+A failed check exits non-zero with the reason on stderr, rather than writing a file that would be
+graded as a broken card.
+
+Paths come from the environment, with the grader's own defaults:
+
+  MAKEFUN_INPUT_DIR   ignored; this entry reads nothing per case
+  MAKEFUN_OUTPUT_DIR  where entry.png is written (default /output)
 """
-
-from __future__ import annotations
 
 import os
 import struct
 import sys
-from pathlib import Path
 
-MAX_BYTES = 1 << 20      # the judge reads at most 1 MiB
-MAX_SIDE = 1024          # and at most 1024 by 1024 pixels
-
-
-def png_size(data: bytes) -> tuple[int, int]:
-    """Width and height from the IHDR chunk, which a whole PNG always carries first."""
-    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
-        raise ValueError("not a PNG with a leading IHDR")
-    return struct.unpack(">II", data[16:24])
+EXPECTED_SIDE = 1024
+SIZE_CAP = 1024 * 1024          # the grader refuses an entry image above this
 
 
-def png_is_whole(data: bytes) -> bool:
-    """True when the file ends on its IEND chunk, so no chunk is truncated."""
-    return data[-8:-4] == b"IEND"
+def fail(reason):
+    print(f"main.py: {reason}", file=sys.stderr)
+    return 1
 
 
-def main() -> int:
-    here = Path(__file__).resolve().parent
-    src = here / "assets" / "entry.png"
-    data = src.read_bytes()
+def png_signature(data):
+    return data[:8] == b"\x89PNG\r\n\x1a\n"
 
-    if len(data) > MAX_BYTES:
-        print(f"entry.png is {len(data)} bytes, over the {MAX_BYTES} cap", file=sys.stderr)
-        return 1
+
+def ihdr(data):
+    """Width and height from the IHDR chunk, which a PNG must carry first."""
+    if len(data) < 33:
+        raise ValueError("file is shorter than a PNG header")
+    length, kind = struct.unpack(">I4s", data[8:16])
+    if kind != b"IHDR" or length != 13:
+        raise ValueError("the first chunk is not an IHDR")
+    width, height, depth, colour = struct.unpack(">IIBB", data[16:26])
+    return width, height, depth, colour
+
+
+def main():
+    here = os.path.dirname(os.path.abspath(__file__))
+    src = os.path.join(here, "assets", "entry.png")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    dst = os.path.join(out_dir, "entry.png")
+
+    if not os.path.exists(src):
+        return fail(f"no card at {src}")
+
+    data = open(src, "rb").read()
+
+    if not png_signature(data):
+        return fail("the card does not begin with the PNG signature")
     try:
-        w, h = png_size(data)
-    except ValueError as exc:
-        print(f"entry.png is not a readable PNG: {exc}", file=sys.stderr)
-        return 1
-    if w > MAX_SIDE or h > MAX_SIDE:
-        print(f"entry.png is {w}x{h}, over the {MAX_SIDE} cap", file=sys.stderr)
-        return 1
-    if not png_is_whole(data):
-        print("entry.png is truncated: no IEND", file=sys.stderr)
-        return 1
+        width, height, depth, colour = ihdr(data)
+    except (ValueError, struct.error) as exc:
+        return fail(f"unreadable header: {exc}")
+    if width != EXPECTED_SIDE or height != EXPECTED_SIDE:
+        return fail(f"the card is {width}x{height}, not {EXPECTED_SIDE}x{EXPECTED_SIDE}")
+    if depth != 8 or colour not in (2, 6):
+        return fail(f"the card is {depth}-bit colour type {colour}, not an 8-bit RGB or RGBA image")
+    if not data.rstrip(b"\x00").endswith(b"IEND\xaeB`\x82"):
+        return fail("the card has no IEND chunk, so it is truncated")
+    if len(data) > SIZE_CAP:
+        return fail(f"the card is {len(data)} B, above the {SIZE_CAP} B cap")
 
-    out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    dst = out_dir / "entry.png"
-    dst.write_bytes(data)
+    os.makedirs(out_dir, exist_ok=True)
+    with open(dst, "wb") as f:
+        f.write(data)
 
-    print(f"wrote {dst} ({len(data)} bytes, {w}x{h})")
+    print(f"wrote {dst} ({len(data)} bytes, {width}x{height})")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())
