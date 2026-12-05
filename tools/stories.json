@@ -1,0 +1,36 @@
+{
+  "weekday": "SATURDAY",
+  "date_line": "5 DECEMBER 2026",
+  "stories": [
+    {
+      "region": "EUROPE",
+      "headline": "Reform mayor Luke Campbell quits party citing ‘relentless press intrusion’",
+      "glyph": "politics"
+    },
+    {
+      "region": "ASIA",
+      "headline": "22 dead after a truck catches fire inside a tunnel in China’s Fujian province",
+      "glyph": "blast"
+    },
+    {
+      "region": "NORTH AMERICA",
+      "headline": "Trump says US ambassador to the UN, Mike Waltz, will take on a new role",
+      "glyph": "plane"
+    },
+    {
+      "region": "MIDDLE EAST",
+      "headline": "Rights group urges probe into suspected Israeli looting of property in Gaza",
+      "glyph": "justice"
+    },
+    {
+      "region": "AFRICA",
+      "headline": "Nigeria grants N5.45bn to 27,250 people with disabilities",
+      "glyph": "economy"
+    },
+    {
+      "region": "OCEANIA",
+      "headline": "Bushfire containment continues on Tasmania's East Coast and Flinders Island",
+      "glyph": "fire"
+    }
+  ]
+}
